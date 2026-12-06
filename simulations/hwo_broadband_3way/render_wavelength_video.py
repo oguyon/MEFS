@@ -1,0 +1,1272 @@
+#!/usr/bin/env python3
+"""Render HD broadband wavelength-sweep video & slide GIF for 107 Piscium.
+
+Produces a 100-frame (20 sub-bands x 5 Gauss-Legendre nodes, 1.00-1.80 um)
+1920x1080 animation showing fixed focal-plane geometry (4-ring CIRC FPM and
+planet position held stationary in physical l_1.65/D units) as diffraction
+rings, speckles, dynamic 1.0 l/D scalebar, and the 3.0 l_sub/D MEFS photonic
+lantern aperture expand linearly with wavelength.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from typing import Any
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+import imageio_ffmpeg
+import matplotlib
+
+matplotlib.use("Agg")
+from matplotlib.colors import LogNorm
+from matplotlib.lines import Line2D
+from matplotlib.patches import Circle, FancyBboxPatch, Rectangle
+from matplotlib.ticker import FormatStrFormatter, LogFormatterMathtext
+import matplotlib.pyplot as plt
+import numpy as np
+from scipy.interpolate import griddata
+
+from optics_core import (
+    DEFAULT_CATALOG_PATH,
+    LAM_REF_UM,
+    MEFS_APERTURE_RADIUS_LD,
+    N_DM_ACT,
+    R_LYOT_DEFAULT,
+    BroadbandMefsEngine,
+    DualDmCpmPropagator,
+    broadband_target_rates,
+    build_subbands,
+    disk_quadrature,
+    solve_polychromatic_mefs_max_snr,
+)
+
+# Paths & Target Specification
+SIM_DIR = Path(__file__).resolve().parent
+OUT_DIR = SIM_DIR / "output"
+STAGE1_JSON = OUT_DIR / "stage1_fpm_bandavg.json"
+STAGE3_NPZ = OUT_DIR / "stage3_dm_shapes.npz"
+STAGE3_JSON = OUT_DIR / "stage3_dm_summary.json"
+SURVEY_JSON = OUT_DIR / "survey_3way_r500.json"
+
+VIDEO_DIR = OUT_DIR / "videos"
+FIG_DIR = OUT_DIR / "figures"
+PANEL_DIR = FIG_DIR / "panels"
+TMP_FRAME_DIR = VIDEO_DIR / "_frames_107_Piscium"
+
+OUT_MP4 = VIDEO_DIR / "01_wavelength_sweep_107_Piscium.mp4"
+OUT_GIF = FIG_DIR / "anim_wavelength_sweep_107_Piscium.gif"
+
+TARGET_TIC = 113710966
+DM_BIN_INDEX = 3  # rho = 1.6 l_1.65/D bin
+DARK_FLOOR = 1.0e-4
+DARK_KEY = "1e-4"
+F_NUM = 50.0  # F/50 plate scale: 1 l/D = 50 * lam_um [um]
+MAS_PER_REF_LD = 56.720  # 1.65 um / 6.0 m in mas
+
+# Fixed Physical Focal-Plane Extents [l_1.65/D]
+FOV_X_MIN, FOV_X_MAX = -2.2, 4.4
+FOV_Y_MIN, FOV_Y_MAX = -2.8, 2.8
+N_FOV_X, N_FOV_Y = 199, 169
+MODE_HALF_BOX = 1.8
+N_MODE_GRID = 241
+
+# Shared Presentation Palette
+HEX_NAVY = "#0F2942"
+HEX_NAVY_PILL = "#163B5E"
+HEX_TEAL = "#0D9488"
+HEX_CYAN = "#2DD4BF"
+HEX_CYAN_LIGHT = "#38BDF8"
+HEX_BLUE = "#2563EB"
+HEX_CRIMSON = "#DC2626"
+HEX_AMBER = "#D97706"
+HEX_GOLD = "#FDE047"
+HEX_SLATE_DARK = "#1E293B"
+HEX_SLATE_MID = "#475569"
+HEX_SLATE_LIGHT = "#CBD5E1"
+HEX_BG_CARD = "#F8FAFC"
+HEX_BG_ROW_ALT = "#EEF2F7"
+HEX_WHITE = "#FFFFFF"
+
+# Keyframe indices: center GL node (j=2) of sub-bands b=0, 10, 19
+KEYFRAME_MAP: dict[int, Path] = {
+    2: PANEL_DIR / "wf_frame_1p01um.png",
+    52: PANEL_DIR / "wf_frame_1p36um.png",
+    97: PANEL_DIR / "wf_frame_1p77um.png",
+}
+
+_SB_STATE: dict[str, Any] = {}
+_FR_STATE: dict[str, Any] = {}
+
+
+def _configure_matplotlib() -> None:
+    """Apply crisp publication-grade rcParams."""
+    plt.rcParams.update(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
+            "axes.edgecolor": "#475569",
+            "axes.linewidth": 0.95,
+            "xtick.color": "#334155",
+            "ytick.color": "#334155",
+            "axes.labelcolor": "#1E293B",
+            "figure.facecolor": HEX_WHITE,
+            "axes.facecolor": HEX_WHITE,
+        }
+    )
+
+
+def _fmt_sci(val: float, digits: int = 2) -> str:
+    """Format positive float cleanly as mantissa x 10^exp."""
+    if val <= 0.0:
+        return "0"
+    exp = int(math.floor(math.log10(val)))
+    mant = val / (10.0 ** exp)
+    if mant >= 9.995:
+        mant /= 10.0
+        exp += 1
+    return f"{mant:.{digits}f}e{exp:+d}"
+
+
+def _fmt_rej(val: float) -> str:
+    """Format large star-rejection ratio as X.XX x 10^N."""
+    if val <= 0.0:
+        return "0"
+    exp = int(math.floor(math.log10(val)))
+    mant = val / (10.0 ** exp)
+    if mant >= 9.995:
+        mant /= 10.0
+        exp += 1
+    return f"{mant:.2f} × 10$^{{{exp}}}$"
+
+
+def _fmt_hr(val: float) -> str:
+    """Compact exposure-time string in hours."""
+    if val < 10.0:
+        return f"{val:.2f} h"
+    if val < 100.0:
+        return f"{val:.1f} h"
+    return f"{val:.0f} h"
+
+
+def _init_subband_worker(
+    radii: np.ndarray,
+    heights: np.ndarray,
+    z1_m: float,
+    z2_m: float,
+    a1_um: np.ndarray,
+    a2_um: np.ndarray,
+    cat_target: dict[str, Any],
+) -> None:
+    """Initialize propagator and MEFS engine once per sub-band worker."""
+    prop = DualDmCpmPropagator(
+        radii, heights, r_lyot=R_LYOT_DEFAULT, n_grid=256, n_pup=96
+    )
+    _SB_STATE["mefs"] = BroadbandMefsEngine(prop)
+    _SB_STATE["z1_m"] = float(z1_m)
+    _SB_STATE["z2_m"] = float(z2_m)
+    _SB_STATE["a1_um"] = a1_um
+    _SB_STATE["a2_um"] = a2_um
+    _SB_STATE["target"] = cat_target
+
+
+def _solve_one_subband(sb: dict[str, Any]) -> dict[str, Any]:
+    """Solve exact polychromatic MEFS mode w_b and project |w_2D| on fixed grid."""
+    mefs: BroadbandMefsEngine = _SB_STATE["mefs"]
+    target: dict[str, Any] = _SB_STATE["target"]
+    rho_p = float(target["rho_p_ld"])
+    r_star = float(target["r_star_ld"])
+    lam_c = float(sb["lam_c"])
+
+    scene = mefs.build_subband_scene(
+        sb,
+        rho_p,
+        r_star,
+        _SB_STATE["a1_um"],
+        _SB_STATE["a2_um"],
+        _SB_STATE["z1_m"],
+        _SB_STATE["z2_m"],
+    )
+    rates_gl = broadband_target_rates(target, sb["lam_gl"], r_spec=500.0)
+    sol = solve_polychromatic_mefs_max_snr(scene, rates_gl, DARK_FLOOR)
+    w_opt = sol["w"]
+
+    # Project continuous focal-plane mode onto fixed physical [-1.8, +1.8] box
+    scale_sub = lam_c / LAM_REF_UM
+    r_phys_sub = MEFS_APERTURE_RADIUS_LD * scale_sub
+    c_mode = np.linspace(-MODE_HALF_BOX, MODE_HALF_BOX, N_MODE_GRID)
+    dxg, dyg = np.meshgrid(c_mode, c_mode, indexing="ij")
+    in_ap = (dxg ** 2 + dyg ** 2) <= (r_phys_sub ** 2)
+
+    w_pts = (mefs.Q_K @ w_opt) / mefs.sqrt_dA_ap
+    p_src = np.column_stack([mefs.dx_ap, mefs.dy_ap])
+    p_dst = np.column_stack([dxg[in_ap] / scale_sub, dyg[in_ap] / scale_sub])
+    w_re = griddata(p_src, w_pts.real, p_dst, method="cubic")
+    w_im = griddata(p_src, w_pts.imag, p_dst, method="cubic")
+    bad = ~np.isfinite(w_re) | ~np.isfinite(w_im)
+    if np.any(bad):
+        w_re[bad] = griddata(p_src, w_pts.real, p_dst[bad], method="nearest")
+        w_im[bad] = griddata(p_src, w_pts.imag, p_dst[bad], method="nearest")
+
+    w_mag = np.full(in_ap.shape, np.nan, dtype=np.float64)
+    w_mag[in_ap] = np.hypot(w_re, w_im)
+    pk = float(np.nanmax(w_mag))
+    if pk > 0.0:
+        w_mag /= pk
+
+    return {
+        "b": int(sb["idx"]),
+        "lam_c": lam_c,
+        "lam_lo": float(sb["lam_lo"]),
+        "lam_hi": float(sb["lam_hi"]),
+        "r_phys_sub": float(r_phys_sub),
+        "eta_p": float(sol["eta_p"]),
+        "eta_star": float(sol["eta_star"]),
+        "raw_contrast": float(sol["raw_contrast"]),
+        "t_snr10_hr": float(sol["t_10"]) / 3600.0,
+        "w_mag_norm": w_mag.astype(np.float32),
+    }
+
+
+def _init_frame_worker(payload: dict[str, Any]) -> None:
+    """Initialize 2D Dual-DM propagator and shared assets per frame worker."""
+    _configure_matplotlib()
+    prop = DualDmCpmPropagator(
+        payload["radii"],
+        payload["heights"],
+        r_lyot=R_LYOT_DEFAULT,
+        n_grid=256,
+        n_pup=96,
+    )
+    _FR_STATE["prop"] = prop
+    _FR_STATE["payload"] = payload
+    _FR_STATE["a_zero"] = np.zeros((N_DM_ACT, N_DM_ACT), dtype=np.float64)
+    _FR_STATE["cx"] = np.linspace(FOV_X_MIN, FOV_X_MAX, N_FOV_X)
+    _FR_STATE["cy"] = np.linspace(FOV_Y_MIN, FOV_Y_MAX, N_FOV_Y)
+    gx, gy = np.meshgrid(_FR_STATE["cx"], _FR_STATE["cy"], indexing="ij")
+    _FR_STATE["gx"] = gx
+    _FR_STATE["gy"] = gy
+    _FR_STATE["c_mode"] = np.linspace(-MODE_HALF_BOX, MODE_HALF_BOX, N_MODE_GRID)
+
+
+def _draw_planet_ticks(
+    ax: Any,
+    x0: float,
+    y0: float,
+    r_in: float,
+    r_out: float,
+    color: str = HEX_GOLD,
+    lw: float = 1.5,
+) -> None:
+    """Draw 4 open crosshair ticks so the planet PSF peak remains unobstructed."""
+    ax.plot([x0 - r_out, x0 - r_in], [y0, y0], color=color, lw=lw, zorder=6)
+    ax.plot([x0 + r_in, x0 + r_out], [y0, y0], color=color, lw=lw, zorder=6)
+    ax.plot([x0, x0], [y0 - r_out, y0 - r_in], color=color, lw=lw, zorder=6)
+    ax.plot([x0, x0], [y0 + r_in, y0 + r_out], color=color, lw=lw, zorder=6)
+
+
+def _draw_dynamic_scalebar(ax: Any, lam_um: float) -> None:
+    """Draw live growing 1.0 l/D scalebar in fixed focal-plane coordinates."""
+    bar_len_ref = lam_um / LAM_REF_UM
+    bar_um_f50 = F_NUM * lam_um
+    x0 = FOV_X_MIN + 0.24
+    x1 = x0 + bar_len_ref
+    y0 = FOV_Y_MIN + 0.44
+    cap = 0.11
+
+    ax.plot([x0, x1], [y0, y0], color=HEX_WHITE, lw=2.6, zorder=8)
+    ax.plot([x0, x0], [y0 - cap, y0 + cap], color=HEX_WHITE, lw=2.0, zorder=8)
+    ax.plot([x1, x1], [y0 - cap, y0 + cap], color=HEX_WHITE, lw=2.0, zorder=8)
+    ax.text(
+        x0,
+        y0 + 0.22,
+        f"1.0 λ/D = {bar_um_f50:.1f} μm (F/50)",
+        color=HEX_WHITE,
+        fontsize=8.3,
+        fontweight="bold",
+        ha="left",
+        va="bottom",
+        zorder=9,
+        bbox={
+            "boxstyle": "round,pad=0.22",
+            "fc": "#0F172A",
+            "ec": "#64748B",
+            "alpha": 0.80,
+            "lw": 0.7,
+        },
+    )
+
+
+def _render_one_frame(task: tuple[int, int, int, float]) -> dict[str, Any]:
+    """Propagate Pre/Post-DM PSFs at exact lam_um and render 1920x1080 frame."""
+    frame_idx, b_idx, _gl_idx, lam_um = task
+    prop: DualDmCpmPropagator = _FR_STATE["prop"]
+    pl: dict[str, Any] = _FR_STATE["payload"]
+    cx: np.ndarray = _FR_STATE["cx"]
+    cy: np.ndarray = _FR_STATE["cy"]
+    gx: np.ndarray = _FR_STATE["gx"]
+    gy: np.ndarray = _FR_STATE["gy"]
+
+    rho_p = float(pl["rho_p"])
+    r_star = float(pl["r_star"])
+    r_fpm_ref = float(pl["r_fpm_ref"])
+    z1_m = float(pl["z1_m"])
+    z2_m = float(pl["z2_m"])
+    a1_um: np.ndarray = pl["a1_um"]
+    a2_um: np.ndarray = pl["a2_um"]
+    a_zero: np.ndarray = _FR_STATE["a_zero"]
+    sb_info: dict[str, Any] = pl["subband_data"][b_idx]
+
+    sc = LAM_REF_UM / lam_um
+    rho_loc = rho_p * sc
+    r_star_loc = r_star * sc
+    r_fpm_loc = r_fpm_ref * sc
+    r_phys_sub = float(sb_info["r_phys_sub"])
+
+    x_loc = cx * sc
+    y_loc = cy * sc
+
+    # Propagate resolved stellar disk (3x8 GL quadrature, exact to <1e-15)
+    xs_s, ys_s, ws_s = disk_quadrature(3, 8, radius=r_star_loc)
+    im_star_pre = np.zeros((N_FOV_X, N_FOV_Y), dtype=np.float64)
+    im_star_post = np.zeros((N_FOV_X, N_FOV_Y), dtype=np.float64)
+    for sx, sy, sw in zip(xs_s, ys_s, ws_s):
+        ein = prop.p_ent * np.exp(
+            1j * math.pi * (sx * prop.uu + sy * prop.vv)
+        )
+        el_pre, _ = prop.propagate_to_lyot(ein, lam_um, a_zero, a_zero, 0.0, 0.0)
+        el_post, _ = prop.propagate_to_lyot(ein, lam_um, a1_um, a2_um, z1_m, z2_m)
+        ef_pre = prop.propagate_to_focal_grid(el_pre, x_loc, y_loc)
+        ef_post = prop.propagate_to_focal_grid(el_post, x_loc, y_loc)
+        w_f = float(sw) / prop.i_peak_lyot
+        im_star_pre += w_f * (np.abs(ef_pre) ** 2)
+        im_star_post += w_f * (np.abs(ef_post) ** 2)
+
+    # Propagate 1e-5 companion planet PSF (Pre-DM and Post-DM)
+    ein_p = prop.p_ent * np.exp(1j * math.pi * rho_loc * prop.uu)
+    elp_pre, _ = prop.propagate_to_lyot(ein_p, lam_um, a_zero, a_zero, 0.0, 0.0)
+    elp_post, _ = prop.propagate_to_lyot(ein_p, lam_um, a1_um, a2_um, z1_m, z2_m)
+    im_pl_pre = (
+        np.abs(prop.propagate_to_focal_grid(elp_pre, x_loc, y_loc)) ** 2
+    ) / prop.i_peak_lyot
+    im_pl_post = (
+        np.abs(prop.propagate_to_focal_grid(elp_post, x_loc, y_loc)) ** 2
+    ) / prop.i_peak_lyot
+
+    im_tot_pre = np.maximum(im_star_pre + 1.0e-5 * im_pl_pre, 1.0e-8)
+    im_tot_post = np.maximum(im_star_post + 1.0e-5 * im_pl_post, 1.0e-8)
+
+    # Dark-hole mean contrast inside the active 3.0 l_sub/D MEFS aperture
+    dh_mask = ((gx - rho_p) ** 2 + gy ** 2) <= (r_phys_sub ** 2)
+    c_dh_pre = float(np.mean(im_star_pre[dh_mask]))
+    c_dh_post = float(np.mean(im_star_post[dh_mask]))
+    c_gain = c_dh_pre / max(c_dh_post, 1.0e-30)
+
+    # Live chromatic DM phase amplitude 4*pi*RMS/lam [rad]
+    dm1_rms_nm = float(pl["dm1_rms_nm"])
+    dm2_rms_nm = float(pl["dm2_rms_nm"])
+    phi1_rad = 4.0 * math.pi * (dm1_rms_nm * 1.0e-3) / lam_um
+    phi2_rad = 4.0 * math.pi * (dm2_rms_nm * 1.0e-3) / lam_um
+
+    # Live interpolated exposure-curve tracking points
+    lams_c = pl["lams_c"]
+    t_circ_arr = pl["t_circ_20"]
+    t_vvc_arr = pl["t_vvc_20"]
+    t_circ_live = float(np.exp(np.interp(lam_um, lams_c, np.log(t_circ_arr))))
+    t_vvc_live = float(np.exp(np.interp(lam_um, lams_c, np.log(t_vvc_arr))))
+    t_circ_sb = float(t_circ_arr[b_idx])
+    t_vvc_sb = float(t_vvc_arr[b_idx])
+    spd_sb = t_vvc_sb / max(t_circ_sb, 1.0e-12)
+    spd_live = t_vvc_live / max(t_circ_live, 1.0e-12)
+
+    # ------------------------------------------------------------------
+    # Build Exact 1920x1080 Figure (16.0 x 9.0 in @ 120 DPI)
+    # ------------------------------------------------------------------
+    fig = plt.figure(figsize=(16.0, 9.0), dpi=120, facecolor=HEX_WHITE)
+
+    # 0. Header Banner (y = 0.910 .. 1.000)
+    fig.patches.append(
+        Rectangle(
+            (0.0, 0.912),
+            1.0,
+            0.088,
+            transform=fig.transFigure,
+            fc=HEX_NAVY,
+            ec="none",
+            zorder=1,
+        )
+    )
+    fig.patches.append(
+        Rectangle(
+            (0.0, 0.907),
+            1.0,
+            0.005,
+            transform=fig.transFigure,
+            fc=HEX_TEAL,
+            ec="none",
+            zorder=2,
+        )
+    )
+    fig.text(
+        0.018,
+        0.968,
+        "107 Piscium (Tier A, d = 7.64 pc, H = 3.39) — "
+        "Broadband CIRC/MEFS Wavelength Sweep",
+        color=HEX_WHITE,
+        fontsize=12.5,
+        fontweight="bold",
+        va="center",
+        ha="left",
+        zorder=3,
+    )
+    fig.text(
+        0.018,
+        0.931,
+        "4-Ring SiO₂ FPM (r₄ = 0.555 λ₁.₆₅/D = 45.8 μm @ F/50)  •  "
+        "Dual 32×32 DMs (ρ = 1.6 bin)  •  "
+        "20-Sub-Band MEFS (R = 500, d = 10⁻⁴ e⁻/pix/s)",
+        color="#CBD5E1",
+        fontsize=8.35,
+        va="center",
+        ha="left",
+        zorder=3,
+    )
+    # Live readout pill on header right
+    fig.patches.append(
+        FancyBboxPatch(
+            (0.638, 0.924),
+            0.346,
+            0.062,
+            boxstyle="round,pad=0.004,rounding_size=0.010",
+            transform=fig.transFigure,
+            fc=HEX_NAVY_PILL,
+            ec=HEX_CYAN_LIGHT,
+            lw=1.4,
+            zorder=2,
+        )
+    )
+    fig.text(
+        0.811,
+        0.955,
+        f"λ = {lam_um:.3f} μm   |   Sub-Band #{b_idx + 1:02d}/20   |   "
+        f"ρ(λ) = {rho_loc:.2f} λ/D",
+        color=HEX_GOLD,
+        fontsize=11.5,
+        fontweight="bold",
+        va="center",
+        ha="center",
+        zorder=4,
+    )
+
+    # ------------------------------------------------------------------
+    # Top Row: 3 Focal-Plane Panels (h = 0.405, y = 0.453 .. 0.858)
+    # ------------------------------------------------------------------
+    fov_ext = [FOV_X_MIN, FOV_X_MAX, FOV_Y_MIN, FOV_Y_MAX]
+    psf_norm = LogNorm(vmin=1.0e-7, vmax=1.0e-2)
+
+    # Panel 1: Pre-DM Actuation PSF
+    ax1 = fig.add_axes([0.048, 0.453, 0.2685, 0.405])
+    ax1.imshow(
+        im_tot_pre.T,
+        origin="lower",
+        extent=fov_ext,
+        cmap="inferno",
+        norm=psf_norm,
+        aspect="equal",
+        interpolation="bilinear",
+    )
+    ax1.add_patch(
+        Circle((0.0, 0.0), r_fpm_ref, fill=False, ec=HEX_WHITE, ls="--", lw=1.35, zorder=5)
+    )
+    ax1.add_patch(
+        Circle((rho_p, 0.0), r_phys_sub, fill=False, ec=HEX_CYAN, ls="--", lw=1.85, zorder=5)
+    )
+    ax1.plot(0.0, 0.0, "+", color=HEX_WHITE, ms=7.0, mew=1.5, zorder=6)
+    _draw_planet_ticks(ax1, rho_p, 0.0, 0.16, 0.34, color=HEX_GOLD, lw=1.5)
+    _draw_dynamic_scalebar(ax1, lam_um)
+
+    leg_handles = [
+        Line2D([0], [0], color=HEX_WHITE, ls="--", lw=1.4, label="FPM r₄=0.555"),
+        Line2D(
+            [0], [0], color=HEX_CYAN, ls="--", lw=1.8, label="MEFS 3λ$_{\\mathrm{sub}}$/D"
+        ),
+    ]
+    leg1 = ax1.legend(
+        handles=leg_handles,
+        loc="upper left",
+        ncol=1,
+        fontsize=7.3,
+        frameon=True,
+        facecolor="#0F172A",
+        edgecolor="#475569",
+        framealpha=0.80,
+        handlelength=1.8,
+        handletextpad=0.45,
+        borderpad=0.32,
+        labelspacing=0.24,
+    )
+    for txt in leg1.get_texts():
+        txt.set_color("#F1F5F9")
+        txt.set_fontweight("bold")
+    leg1.set_zorder(8)
+
+    ax1.text(
+        FOV_X_MAX - 0.16,
+        FOV_Y_MAX - 0.18,
+        f"DH Mean: {_fmt_sci(c_dh_pre)}",
+        color="#FDE68A",
+        fontsize=8.2,
+        fontweight="bold",
+        ha="right",
+        va="top",
+        zorder=8,
+        bbox={
+            "boxstyle": "round,pad=0.24",
+            "fc": "#0F172A",
+            "ec": "#64748B",
+            "alpha": 0.82,
+            "lw": 0.7,
+        },
+    )
+    ax1.set_title(
+        "Pre-DM Actuation PSF (Flat DM + 10⁻⁵ Planet)",
+        fontsize=10.6,
+        fontweight="bold",
+        color=HEX_NAVY,
+        pad=8.0,
+    )
+    ax1.set_xlabel(
+        "Focal Plane x [λ₁.₆₅/D]  (1 unit = 82.5 μm @ F/50)",
+        fontsize=8.6,
+    )
+    ax1.set_ylabel("Focal Plane y [λ₁.₆₅/D]", fontsize=9.2)
+    ax1.set_xticks([-2, -1, 0, 1, 2, 3, 4])
+    ax1.set_yticks([-2, -1, 0, 1, 2])
+    ax1.tick_params(labelsize=8.4)
+
+    # Panel 2: Post-DM Actuation PSF (shares colorbar with Panel 1)
+    ax2 = fig.add_axes([0.336, 0.453, 0.2685, 0.405])
+    im_post_obj = ax2.imshow(
+        im_tot_post.T,
+        origin="lower",
+        extent=fov_ext,
+        cmap="inferno",
+        norm=psf_norm,
+        aspect="equal",
+        interpolation="bilinear",
+    )
+    ax2.add_patch(
+        Circle((0.0, 0.0), r_fpm_ref, fill=False, ec=HEX_WHITE, ls="--", lw=1.35, zorder=5)
+    )
+    ax2.add_patch(
+        Circle((rho_p, 0.0), r_phys_sub, fill=False, ec=HEX_CYAN, ls="--", lw=1.85, zorder=5)
+    )
+    ax2.plot(0.0, 0.0, "+", color=HEX_WHITE, ms=7.0, mew=1.5, zorder=6)
+    _draw_planet_ticks(ax2, rho_p, 0.0, 0.16, 0.34, color=HEX_GOLD, lw=1.5)
+    _draw_dynamic_scalebar(ax2, lam_um)
+
+    gain_col = "#4ADE80" if c_gain >= 2.0 else "#FDE68A"
+    ax2.text(
+        FOV_X_MAX - 0.16,
+        FOV_Y_MAX - 0.18,
+        f"DH Mean: {_fmt_sci(c_dh_post)}  ({c_gain:.1f}× gain)",
+        color=gain_col,
+        fontsize=8.2,
+        fontweight="bold",
+        ha="right",
+        va="top",
+        zorder=8,
+        bbox={
+            "boxstyle": "round,pad=0.24",
+            "fc": "#0F172A",
+            "ec": "#2DD4BF",
+            "alpha": 0.85,
+            "lw": 0.8,
+        },
+    )
+    ax2.set_title(
+        "Post-DM Actuation PSF (Dual DM + 10⁻⁵ Planet)",
+        fontsize=10.6,
+        fontweight="bold",
+        color=HEX_NAVY,
+        pad=8.0,
+    )
+    ax2.set_xlabel(
+        "Focal Plane x [λ₁.₆₅/D]  (Planet Fixed at +1.553)",
+        fontsize=8.6,
+    )
+    ax2.set_xticks([-2, -1, 0, 1, 2, 3, 4])
+    ax2.set_yticks([-2, -1, 0, 1, 2])
+    ax2.set_yticklabels([])
+    ax2.tick_params(labelsize=8.4)
+
+    # ONE shared log-contrast colorbar on right of Panel 2
+    cax_psf = fig.add_axes([0.612, 0.453, 0.013, 0.405])
+    cb_psf = fig.colorbar(im_post_obj, cax=cax_psf)
+    cb_psf.set_label("Relative Intensity (Star Peak = 1)", fontsize=8.8, labelpad=4)
+    cb_psf.ax.tick_params(labelsize=8.2)
+
+    # Panel 3: MEFS Selected Photonic Mode |w_2D| on fixed physical coordinates
+    ax3 = fig.add_axes([0.708, 0.453, 0.2278, 0.405])
+    mode_cmap = plt.get_cmap("magma").copy()
+    mode_cmap.set_bad("#1E293B")
+    w_mag = sb_info["w_mag_norm"]
+    im_mode = ax3.imshow(
+        w_mag.T,
+        origin="lower",
+        extent=[-MODE_HALF_BOX, MODE_HALF_BOX, -MODE_HALF_BOX, MODE_HALF_BOX],
+        cmap=mode_cmap,
+        vmin=0.0,
+        vmax=1.0,
+        aspect="equal",
+        interpolation="bilinear",
+    )
+    ax3.add_patch(
+        Circle((0.0, 0.0), r_phys_sub, fill=False, ec=HEX_CYAN, ls="--", lw=2.0, zorder=5)
+    )
+    # Fixed star position (-rho_p, 0) & FPM outer-edge reference arc
+    ax3.add_patch(
+        Circle(
+            (-rho_p, 0.0),
+            r_fpm_ref,
+            fill=False,
+            ec="#94A3B8",
+            ls=":",
+            lw=1.15,
+            alpha=0.90,
+            zorder=4,
+        )
+    )
+    ax3.plot(-rho_p, 0.0, "+", color=HEX_WHITE, ms=8.5, mew=2.0, zorder=7)
+    ax3.text(
+        -rho_p - 0.14,
+        0.16,
+        "Star",
+        color=HEX_WHITE,
+        fontsize=7.6,
+        fontweight="bold",
+        ha="left",
+        va="bottom",
+        zorder=8,
+        bbox={
+            "boxstyle": "round,pad=0.11",
+            "fc": "#0F172A",
+            "ec": "#64748B",
+            "alpha": 0.75,
+            "lw": 0.6,
+        },
+    )
+    _draw_planet_ticks(ax3, 0.0, 0.0, 0.11, 0.23, color=HEX_GOLD, lw=1.4)
+
+    ax3.text(
+        MODE_HALF_BOX - 0.08,
+        -MODE_HALF_BOX + 0.08,
+        f"$\\eta_p$ = {sb_info['eta_p'] * 100.0:.1f}%",
+        color=HEX_GOLD,
+        fontsize=8.6,
+        fontweight="bold",
+        ha="right",
+        va="bottom",
+        zorder=8,
+        bbox={
+            "boxstyle": "round,pad=0.20",
+            "fc": "#0F172A",
+            "ec": "#64748B",
+            "alpha": 0.85,
+            "lw": 0.7,
+        },
+    )
+    ax3.set_xlim(-MODE_HALF_BOX, MODE_HALF_BOX)
+    ax3.set_ylim(-MODE_HALF_BOX, MODE_HALF_BOX)
+    ax3.set_title(
+        f"MEFS Mode |w₂D| ($r_{{\\mathrm{{ap}}}}$ = {r_phys_sub:.2f} λ₁.₆₅/D)",
+        fontsize=10.4,
+        fontweight="bold",
+        color=HEX_NAVY,
+        pad=8.0,
+    )
+    ax3.set_xlabel("Δx from Planet [λ₁.₆₅/D]", fontsize=9.0)
+    ax3.set_ylabel("Δy from Planet [λ₁.₆₅/D]", fontsize=9.0)
+    ax3.set_xticks([-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5])
+    ax3.set_yticks([-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5])
+    ax3.tick_params(labelsize=8.2)
+
+    cax_mode = fig.add_axes([0.943, 0.453, 0.013, 0.405])
+    cb_mode = fig.colorbar(im_mode, cax=cax_mode)
+    cb_mode.set_label("Normalized |w₂D|", fontsize=8.8, labelpad=4)
+    cb_mode.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
+    cb_mode.ax.tick_params(labelsize=8.2)
+
+    # ------------------------------------------------------------------
+    # Bottom Row (y = 0.068 .. 0.338): DM1/DM2 | Exposure Spectrum | Card
+    # ------------------------------------------------------------------
+    a1_nm = a1_um * 1.0e3
+    a2_nm = a2_um * 1.0e3
+    dm_ext = [-16.0, 16.0, -16.0, 16.0]
+
+    # Bottom-Left: DM1 & DM2 Surface Shapes sharing ONE ±30 nm colorbar
+    ax_dm1 = fig.add_axes([0.048, 0.068, 0.14625, 0.260])
+    ax_dm1.imshow(
+        a1_nm.T,
+        origin="lower",
+        extent=dm_ext,
+        cmap="RdBu_r",
+        vmin=-30.0,
+        vmax=30.0,
+        aspect="equal",
+        interpolation="nearest",
+    )
+    ax_dm1.add_patch(
+        Circle((0.0, 0.0), 16.0, fill=False, ec=HEX_NAVY, ls="--", lw=1.25)
+    )
+    ax_dm1.set_title(
+        f"DM1 (z₁ = -3 m)  RMS {dm1_rms_nm:.1f} nm\n"
+        f"4π·RMS/λ = {phi1_rad:.3f} rad",
+        fontsize=9.1,
+        fontweight="bold",
+        color=HEX_NAVY,
+        pad=5.0,
+    )
+    ax_dm1.set_xlabel("DM1 x [mm]", fontsize=8.6)
+    ax_dm1.set_ylabel("DM y [mm]", fontsize=8.8)
+    ax_dm1.set_xticks([-15, 0, 15])
+    ax_dm1.set_yticks([-15, 0, 15])
+    ax_dm1.tick_params(labelsize=8.0)
+
+    ax_dm2 = fig.add_axes([0.207, 0.068, 0.14625, 0.260])
+    im_dm2 = ax_dm2.imshow(
+        a2_nm.T,
+        origin="lower",
+        extent=dm_ext,
+        cmap="RdBu_r",
+        vmin=-30.0,
+        vmax=30.0,
+        aspect="equal",
+        interpolation="nearest",
+    )
+    ax_dm2.add_patch(
+        Circle((0.0, 0.0), 16.0, fill=False, ec=HEX_NAVY, ls="--", lw=1.25)
+    )
+    ax_dm2.set_title(
+        f"DM2 (z₂ = +3 m)  RMS {dm2_rms_nm:.1f} nm\n"
+        f"4π·RMS/λ = {phi2_rad:.3f} rad",
+        fontsize=9.1,
+        fontweight="bold",
+        color=HEX_NAVY,
+        pad=5.0,
+    )
+    ax_dm2.set_xlabel("DM2 x [mm]", fontsize=8.6)
+    ax_dm2.set_xticks([-15, 0, 15])
+    ax_dm2.set_yticks([-15, 0, 15])
+    ax_dm2.set_yticklabels([])
+    ax_dm2.tick_params(labelsize=8.0)
+
+    cax_dm = fig.add_axes([0.360, 0.068, 0.012, 0.260])
+    cb_dm = fig.colorbar(im_dm2, cax=cax_dm)
+    cb_dm.set_label("DM Surface [nm]", fontsize=8.5, labelpad=3)
+    cb_dm.set_ticks([-30, -15, 0, 15, 30])
+    cb_dm.ax.tick_params(labelsize=7.9)
+
+    # Bottom-Center: Live Broadband R=500 Exposure Spectrum
+    ax_sp = fig.add_axes([0.448, 0.068, 0.276, 0.270])
+    ax_sp.set_yscale("log")
+    ax_sp.fill_between(
+        lams_c, t_circ_arr, t_vvc_arr, color=HEX_TEAL, alpha=0.10, zorder=1
+    )
+    ax_sp.axvspan(
+        sb_info["lam_lo"],
+        sb_info["lam_hi"],
+        color="#FDE047",
+        alpha=0.22,
+        zorder=2,
+    )
+    vvc_ch = int(pl["vvc_best_charge"])
+    ax_sp.plot(
+        lams_c,
+        t_vvc_arr,
+        "s--",
+        color=HEX_CRIMSON,
+        lw=2.0,
+        ms=4.0,
+        label=f"VVC{vvc_ch}+IFS (avg {pl['t_vvc_avg']:.0f} h)",
+        zorder=3,
+    )
+    ax_sp.plot(
+        lams_c,
+        t_circ_arr,
+        "o-",
+        color=HEX_TEAL,
+        lw=2.3,
+        ms=4.3,
+        label=f"CIRC/MEFS (avg {pl['t_circ_avg']:.0f} h)",
+        zorder=4,
+    )
+
+    # Glowing vertical cursor + tracking dots
+    ax_sp.axvline(lam_um, color="#F59E0B", lw=5.5, alpha=0.25, zorder=5)
+    ax_sp.axvline(lam_um, color=HEX_AMBER, lw=1.7, alpha=0.95, zorder=6)
+    ax_sp.plot(
+        lam_um, t_vvc_live, "o", color=HEX_CRIMSON, ms=12.0, alpha=0.28, zorder=7
+    )
+    ax_sp.plot(
+        lam_um,
+        t_vvc_live,
+        "o",
+        color=HEX_CRIMSON,
+        mec=HEX_WHITE,
+        mew=1.5,
+        ms=6.8,
+        zorder=8,
+    )
+    ax_sp.plot(
+        lam_um, t_circ_live, "o", color=HEX_TEAL, ms=13.0, alpha=0.30, zorder=7
+    )
+    ax_sp.plot(
+        lam_um,
+        t_circ_live,
+        "o",
+        color=HEX_TEAL,
+        mec=HEX_WHITE,
+        mew=1.5,
+        ms=7.2,
+        zorder=8,
+    )
+
+    # Smart speedup badge between curves at live wavelength
+    y_mid = math.sqrt(t_circ_live * t_vvc_live)
+    dx_lbl = 0.045 if lam_um < 1.56 else -0.055
+    y_badge = y_mid if lam_um < 1.56 else (0.86 * y_mid)
+    ha_lbl = "left" if lam_um < 1.56 else "right"
+    ax_sp.text(
+        lam_um + dx_lbl,
+        y_badge,
+        f"{spd_live:.2f}× faster",
+        color=HEX_NAVY,
+        fontsize=8.3,
+        fontweight="bold",
+        ha=ha_lbl,
+        va="center",
+        zorder=9,
+        bbox={
+            "boxstyle": "round,pad=0.22",
+            "fc": "#FEF3C7",
+            "ec": HEX_AMBER,
+            "lw": 0.95,
+            "alpha": 0.95,
+        },
+    )
+
+    ax_sp.set_xlim(0.99, 1.81)
+    ax_sp.set_ylim(55.0, 2400.0)
+    ax_sp.set_yticks([100.0, 300.0, 1000.0])
+    ax_sp.yaxis.set_major_formatter(FormatStrFormatter("%.0f"))
+    ax_sp.yaxis.set_minor_formatter(LogFormatterMathtext(labelOnlyBase=True))
+    ax_sp.grid(True, which="major", ls=":", color=HEX_SLATE_LIGHT, lw=0.85)
+    ax_sp.grid(True, which="minor", ls=":", color="#E2E8F0", lw=0.55)
+    ax_sp.set_title(
+        "Broadband R = 500 Exposure Spectrum (d = 10⁻⁴ e⁻/pix/s)",
+        fontsize=9.8,
+        fontweight="bold",
+        color=HEX_NAVY,
+        pad=7.0,
+    )
+    ax_sp.set_xlabel("Wavelength λ [μm]", fontsize=8.8)
+    ax_sp.set_ylabel("$t_{\\mathrm{SNR}=10}$ [hours]", fontsize=9.0)
+    ax_sp.tick_params(labelsize=8.2)
+    ax_sp.legend(
+        loc="upper left",
+        fontsize=8.0,
+        framealpha=0.94,
+        edgecolor=HEX_SLATE_LIGHT,
+    )
+
+    # Bottom-Right: Live Quantitative Metrics Card
+    card_x, card_y, card_w, card_h = 0.742, 0.048, 0.244, 0.312
+    fig.patches.append(
+        FancyBboxPatch(
+            (card_x, card_y),
+            card_w,
+            card_h,
+            boxstyle="round,pad=0.003,rounding_size=0.009",
+            transform=fig.transFigure,
+            fc=HEX_BG_CARD,
+            ec="#94A3B8",
+            lw=1.1,
+            zorder=2,
+        )
+    )
+    fig.patches.append(
+        FancyBboxPatch(
+            (card_x, card_y + card_h - 0.036),
+            card_w,
+            0.036,
+            boxstyle="round,pad=0.003,rounding_size=0.007",
+            transform=fig.transFigure,
+            fc=HEX_NAVY,
+            ec="none",
+            zorder=3,
+        )
+    )
+    fig.text(
+        card_x + 0.5 * card_w,
+        card_y + card_h - 0.018,
+        "LIVE CHANNEL TELEMETRY",
+        color=HEX_WHITE,
+        fontsize=9.6,
+        fontweight="bold",
+        ha="center",
+        va="center",
+        zorder=4,
+    )
+
+    rows: list[tuple[str, str, str]] = [
+        (
+            "Wavelength λ",
+            f"{lam_um:.3f} μm  (Sub-Band {b_idx + 1:02d}/20)",
+            HEX_NAVY,
+        ),
+        (
+            "Planet Sep. ρ(λ)",
+            f"{rho_loc:.2f} λ/D  ({rho_p * MAS_PER_REF_LD:.1f} mas)",
+            HEX_NAVY,
+        ),
+        (
+            "FPM Outer r₄(λ)",
+            f"{r_fpm_loc:.3f} λ/D  (45.8 μm)",
+            HEX_SLATE_DARK,
+        ),
+        (
+            "DH Pre → Post",
+            f"{_fmt_sci(c_dh_pre, 1)} → {_fmt_sci(c_dh_post, 1)} ({c_gain:.1f}×)",
+            HEX_TEAL if c_gain >= 2.0 else HEX_AMBER,
+        ),
+        (
+            "MEFS Coupling $\\eta_p$",
+            f"{sb_info['eta_p'] * 100.0:.1f}%  ($r_{{\\mathrm{{ap}}}}$ = {r_phys_sub:.2f})",
+            HEX_TEAL,
+        ),
+        (
+            "Star Rejection $\\eta_p/\\eta_s$",
+            _fmt_rej(sb_info["raw_contrast"]),
+            HEX_BLUE,
+        ),
+        (
+            f"t₁₀ (CIRC vs VVC{vvc_ch})",
+            f"{_fmt_hr(t_circ_sb)} vs {_fmt_hr(t_vvc_sb)} ({spd_sb:.2f}×)",
+            HEX_CRIMSON,
+        ),
+        (
+            "DM1 / DM2 RMS",
+            f"{dm1_rms_nm:.2f} / {dm2_rms_nm:.2f} nm (PV 56 nm)",
+            HEX_SLATE_DARK,
+        ),
+    ]
+
+    row_top = card_y + card_h - 0.044
+    row_step = (card_h - 0.052) / len(rows)
+    for r_idx, (lbl, val, vcol) in enumerate(rows):
+        yc = row_top - (r_idx + 0.5) * row_step
+        if r_idx % 2 == 1:
+            fig.patches.append(
+                Rectangle(
+                    (card_x + 0.004, yc - 0.48 * row_step),
+                    card_w - 0.008,
+                    0.96 * row_step,
+                    transform=fig.transFigure,
+                    fc=HEX_BG_ROW_ALT,
+                    ec="none",
+                    zorder=3,
+                )
+            )
+        fig.text(
+            card_x + 0.009,
+            yc,
+            lbl,
+            color=HEX_SLATE_MID,
+            fontsize=8.6,
+            fontweight="bold",
+            ha="left",
+            va="center",
+            zorder=4,
+        )
+        fig.text(
+            card_x + card_w - 0.009,
+            yc,
+            val,
+            color=vcol,
+            fontsize=8.7,
+            fontweight="bold",
+            ha="right",
+            va="center",
+            zorder=4,
+        )
+
+    out_png = TMP_FRAME_DIR / f"frame_{frame_idx:03d}.png"
+    fig.savefig(out_png, dpi=120)
+    plt.close(fig)
+
+    if frame_idx in KEYFRAME_MAP:
+        shutil.copy2(out_png, KEYFRAME_MAP[frame_idx])
+
+    return {
+        "frame_idx": frame_idx,
+        "b": b_idx,
+        "lam_um": lam_um,
+        "rho_loc": rho_loc,
+        "r_fpm_loc": r_fpm_loc,
+        "r_phys_sub": r_phys_sub,
+        "c_dh_pre": c_dh_pre,
+        "c_dh_post": c_dh_post,
+        "c_gain": c_gain,
+        "eta_p": float(sb_info["eta_p"]),
+        "raw_contrast": float(sb_info["raw_contrast"]),
+        "t_circ_sb": t_circ_sb,
+        "t_vvc_sb": t_vvc_sb,
+        "spd_sb": spd_sb,
+        "phi1_rad": phi1_rad,
+        "phi2_rad": phi2_rad,
+    }
+
+
+def _encode_outputs(ffmpeg_exe: str) -> None:
+    """Encode 1920x1080 MP4 and 2-pass slide-ready 880x495 animated GIF."""
+    frame_pat = str(TMP_FRAME_DIR / "frame_%03d.png")
+
+    # 1. Standalone HD MP4 (1920x1080, 10 fps, 10.0 s)
+    cmd_mp4 = [
+        ffmpeg_exe,
+        "-y",
+        "-framerate",
+        "10",
+        "-i",
+        frame_pat,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        "18",
+        "-movflags",
+        "+faststart",
+        str(OUT_MP4),
+    ]
+    subprocess.run(cmd_mp4, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    # 2. 2-pass animated GIF (880x495, 50 stride-2 frames @ 8 fps = 6.25 s)
+    palette_png = TMP_FRAME_DIR / "palette.png"
+    vf_base = "select='not(mod(n\\,2))',setpts=N/8/TB,scale=880:495:flags=lanczos"
+
+    # Try high-quality palette first; tune max_colors/dither to hit 2.5-4.5 MB
+    gif_configs = (
+        ("max_colors=224:stats_mode=diff", "dither=bayer:bayer_scale=3:diff_mode=rectangle"),
+        ("max_colors=160:stats_mode=diff", "dither=bayer:bayer_scale=3:diff_mode=rectangle"),
+        ("max_colors=128:stats_mode=diff", "dither=bayer:bayer_scale=4:diff_mode=rectangle"),
+    )
+    for pal_opts, use_opts in gif_configs:
+        cmd_p1 = [
+            ffmpeg_exe,
+            "-y",
+            "-framerate",
+            "16",
+            "-i",
+            frame_pat,
+            "-vf",
+            f"{vf_base},palettegen={pal_opts}",
+            str(palette_png),
+        ]
+        subprocess.run(cmd_p1, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        cmd_p2 = [
+            ffmpeg_exe,
+            "-y",
+            "-framerate",
+            "16",
+            "-i",
+            frame_pat,
+            "-i",
+            str(palette_png),
+            "-lavfi",
+            f"[0:v]{vf_base}[x];[x][1:v]paletteuse={use_opts}",
+            "-r",
+            "8",
+            "-loop",
+            "0",
+            str(OUT_GIF),
+        ]
+        subprocess.run(cmd_p2, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        size_mb = OUT_GIF.stat().st_size / (1024.0 * 1024.0)
+        print(f"  GIF pass ({pal_opts}) -> {size_mb:.2f} MB")
+        if size_mb <= 4.5:
+            break
+
+
+def main() -> None:
+    """Solve 20 MEFS sub-bands, render 100 HD frames in parallel, and encode."""
+    t_start = time.perf_counter()
+    VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+    PANEL_DIR.mkdir(parents=True, exist_ok=True)
+    if TMP_FRAME_DIR.exists():
+        shutil.rmtree(TMP_FRAME_DIR)
+    TMP_FRAME_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Load all simulation inputs
+    with STAGE1_JSON.open("r", encoding="utf-8") as fp:
+        s1 = json.load(fp)
+    sel = s1["selected_design"]
+    radii = np.asarray(sel["radii_ref_ld"], dtype=np.float64)
+    heights = np.asarray(sel["heights_um"], dtype=np.float64)
+    r_fpm_ref = float(sel["r_outer_ld"])
+
+    d3 = np.load(STAGE3_NPZ)
+    z1_m = float(d3["z1_m"])
+    z2_m = float(d3["z2_m"])
+    a1_um = np.asarray(d3["a1_all_um"][DM_BIN_INDEX], dtype=np.float64)
+    a2_um = np.asarray(d3["a2_all_um"][DM_BIN_INDEX], dtype=np.float64)
+
+    with STAGE3_JSON.open("r", encoding="utf-8") as fp:
+        s3 = json.load(fp)
+    sep_meta = s3["separations"][DM_BIN_INDEX]
+    dm1_rms_nm = float(sep_meta["dm1_rms_nm"])
+    dm2_rms_nm = float(sep_meta["dm2_rms_nm"])
+
+    with SURVEY_JSON.open("r", encoding="utf-8") as fp:
+        surv = json.load(fp)
+    surv_tgt = next(
+        t for t in surv["targets"] if int(t["tic_id_num"]) == TARGET_TIC
+    )
+
+    with DEFAULT_CATALOG_PATH.open("r", encoding="utf-8") as fp:
+        cat_targets = json.load(fp)["targets"]
+    cat_tgt = next(
+        t for t in cat_targets if int(t["tic_id_num"]) == TARGET_TIC
+    )
+
+    subbands = build_subbands()
+    print(
+        f"Target: {surv_tgt['hostname']} (TIC {TARGET_TIC}, "
+        f"rho_p = {surv_tgt['rho_p_ld']:.4f} l_1.65/D, DM bin {sep_meta['rho_ref_ld']:.1f})"
+    )
+
+    # Stage 1: Solve all 20 polychromatic MEFS sub-bands in parallel
+    t1 = time.perf_counter()
+    with ProcessPoolExecutor(
+        max_workers=20,
+        initializer=_init_subband_worker,
+        initargs=(radii, heights, z1_m, z2_m, a1_um, a2_um, cat_tgt),
+    ) as pool:
+        sb_results = list(pool.map(_solve_one_subband, subbands))
+    sb_results.sort(key=lambda x: x["b"])
+    print(f"Solved 20 MEFS sub-bands in {time.perf_counter() - t1:.2f} s")
+
+    # Cross-check solved sub-band metrics against survey_3way_r500.json
+    cpm_sbs = surv_tgt["cpm_mefs"][DARK_KEY]["snr_optimal"]["subbands"]
+    vvc_sbs = surv_tgt["vvc_ifs"][DARK_KEY]["best"]["subbands"]
+    max_ep_diff = max(
+        abs(sb_results[b]["eta_p"] - float(cpm_sbs[b]["eta_p"])) for b in range(20)
+    )
+    max_t_diff = max(
+        abs(sb_results[b]["t_snr10_hr"] - float(cpm_sbs[b]["t_snr10_hr"]))
+        for b in range(20)
+    )
+    print(
+        f"Survey cross-check: max |d eta_p| = {max_ep_diff:.2e}, "
+        f"max |d t_10| = {max_t_diff:.2e} h"
+    )
+    if max_ep_diff > 1.0e-5 or max_t_diff > 1.0e-2:
+        raise AssertionError("Sub-band MEFS solve diverged from survey_3way_r500.json")
+
+    # Build sorted 100-frame schedule (20 sub-bands x 5 GL nodes)
+    raw_frames: list[tuple[int, int, float]] = []
+    for sb in subbands:
+        b = int(sb["idx"])
+        for j, lam_j in enumerate(sb["lam_gl"]):
+            raw_frames.append((b, j, float(lam_j)))
+    raw_frames.sort(key=lambda item: item[2])
+    tasks = [
+        (idx, b, j, lam_val) for idx, (b, j, lam_val) in enumerate(raw_frames)
+    ]
+
+    payload = {
+        "radii": radii,
+        "heights": heights,
+        "r_fpm_ref": r_fpm_ref,
+        "z1_m": z1_m,
+        "z2_m": z2_m,
+        "a1_um": a1_um,
+        "a2_um": a2_um,
+        "dm1_rms_nm": dm1_rms_nm,
+        "dm2_rms_nm": dm2_rms_nm,
+        "rho_p": float(surv_tgt["rho_p_ld"]),
+        "r_star": float(surv_tgt["r_star_ld"]),
+        "subband_data": sb_results,
+        "lams_c": np.array([float(sb["lam_c"]) for sb in subbands], dtype=np.float64),
+        "t_circ_20": np.array(
+            [float(x["t_snr10_hr"]) for x in cpm_sbs], dtype=np.float64
+        ),
+        "t_vvc_20": np.array(
+            [float(x["t_snr10_hr"]) for x in vvc_sbs], dtype=np.float64
+        ),
+        "t_circ_avg": float(
+            surv_tgt["cpm_mefs"][DARK_KEY]["snr_optimal"]["t_band_mean_hr"]
+        ),
+        "t_vvc_avg": float(
+            surv_tgt["vvc_ifs"][DARK_KEY]["best"]["t_band_mean_hr"]
+        ),
+        "vvc_best_charge": int(surv_tgt["vvc_ifs"][DARK_KEY]["best_charge"]),
+    }
+
+    # Stage 2: Render all 100 HD frames across 25 parallel workers
+    t2 = time.perf_counter()
+    with ProcessPoolExecutor(
+        max_workers=25,
+        initializer=_init_frame_worker,
+        initargs=(payload,),
+    ) as pool:
+        frame_metrics = list(pool.map(_render_one_frame, tasks))
+    print(f"Rendered 100 HD frames in {time.perf_counter() - t2:.2f} s")
+
+    # Stage 3: Encode MP4 and slide-ready GIF via ffmpeg
+    t3 = time.perf_counter()
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    _encode_outputs(ffmpeg_exe)
+    print(f"Encoded MP4 & GIF in {time.perf_counter() - t3:.2f} s")
+
+    # Clean up temporary frames
+    shutil.rmtree(TMP_FRAME_DIR)
+
+    # Print summary metrics for keyframes & output sizes
+    by_idx = {m["frame_idx"]: m for m in frame_metrics}
+    print("\nKeyframe Summary:")
+    for kf_idx, kf_path in sorted(KEYFRAME_MAP.items()):
+        m = by_idx[kf_idx]
+        sz_kb = kf_path.stat().st_size / 1024.0
+        print(
+            f"  [{kf_path.name}] ({sz_kb:.1f} KB) | lam={m['lam_um']:.4f} um "
+            f"(b={m['b'] + 1:02d}/20) | rho={m['rho_loc']:.3f} l/D | "
+            f"r4={m['r_fpm_loc']:.3f} l/D | r_ap={m['r_phys_sub']:.3f} l_ref/D | "
+            f"DH Pre={m['c_dh_pre']:.2e} -> Post={m['c_dh_post']:.2e} "
+            f"({m['c_gain']:.2f}x) | eta_p={m['eta_p'] * 100:.1f}% | "
+            f"rej={m['raw_contrast']:.2e} | t10={m['t_circ_sb']:.1f}h vs "
+            f"{m['t_vvc_sb']:.1f}h ({m['spd_sb']:.2f}x) | "
+            f"phi1={m['phi1_rad']:.3f} rad"
+        )
+
+    mp4_mb = OUT_MP4.stat().st_size / (1024.0 * 1024.0)
+    gif_mb = OUT_GIF.stat().st_size / (1024.0 * 1024.0)
+    print(f"\nOutputs:")
+    print(f"  MP4: {OUT_MP4} ({mp4_mb:.2f} MB)")
+    print(f"  GIF: {OUT_GIF} ({gif_mb:.2f} MB)")
+    print(f"Total runtime: {time.perf_counter() - t_start:.2f} s")
+
+
+if __name__ == "__main__":
+    main()

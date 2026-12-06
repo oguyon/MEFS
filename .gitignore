@@ -2,3 +2,18 @@ build/
 wdir/
 site/
 *.fits
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Generated slides, PDFs, videos, animations, and simulation outputs
+*.pptx
+*.pdf
+*.npz
+*.mp4
+*.gif
+slide_previews/
+slide_figures/
+simulations/**/output*/
+simulations/*_output/
